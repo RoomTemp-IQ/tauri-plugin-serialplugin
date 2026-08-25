@@ -560,6 +560,9 @@ impl<R: Runtime> SerialPort<R> {
             .or(options.timeout)
             .unwrap_or(DEFAULT_PORT_TIMEOUT_MS);
         let read_size = options.size.unwrap_or(1024);
+        // The CMUX watch path never ran the line router, so `raw` only has
+        // anything to say about a physical port.
+        let raw = options.raw.unwrap_or(false);
 
         if let Ok(virtuals) = self.virtual_ports.lock() {
             if let Some(vp) = virtuals.get(&path).cloned() {
@@ -605,7 +608,7 @@ impl<R: Runtime> SerialPort<R> {
             let hub = guard
                 .as_ref()
                 .ok_or_else(|| Error::String("RX hub missing after start".into()))?;
-            hub.attach_watch(channel, batch_timeout, read_size);
+            hub.attach_watch(channel, batch_timeout, read_size, raw);
             Ok(())
         }) {
             crate::port::watch_registry::unregister(channel_id);

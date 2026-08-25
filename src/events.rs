@@ -98,6 +98,18 @@ pub struct WatchOptions {
     pub size: Option<usize>,
     #[serde(default)]
     pub serial_data_flush_interval_ms: Option<u64>,
+    /// Stream the port's bytes verbatim instead of parsing them as AT text.
+    ///
+    /// The default path runs every chunk through the line router, which decodes it
+    /// as UTF-8, splits it on newlines, trims each line and may reclassify one as a
+    /// [`SerialEvent::Urc`]. That is correct for a modem and lossy for anything
+    /// else: arbitrary binary loses its non-UTF-8 bytes to replacement characters
+    /// and its 0x09/0x0A/0x0D/0x20 bytes to the trim.
+    ///
+    /// With this set, chunks reach [`SerialEvent::Data`] byte for byte and no
+    /// `Urc` events are produced.
+    #[serde(default)]
+    pub raw: Option<bool>,
 }
 
 /// How RX is prepared before sending an exchange payload.

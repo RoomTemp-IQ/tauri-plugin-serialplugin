@@ -174,6 +174,9 @@ pub(crate) struct WatchSlot {
     pub(crate) batch_timeout_ms: u64,
     /// Poll read chunk size for the hub thread.
     pub(crate) read_size: usize,
+    /// Stream bytes verbatim, bypassing the AT line router. See
+    /// [`crate::events::WatchOptions::raw`].
+    pub(crate) raw: bool,
 }
 
 pub(crate) struct DrainSlot {
@@ -229,13 +232,22 @@ impl RxHubShared {
         channel: Channel<SerialEvent>,
         batch_timeout_ms: u64,
         read_size: usize,
+        raw: bool,
     ) {
         crate::sync_util::lock_or_recover(&self.idle).clear();
         *crate::sync_util::lock_or_recover(&self.watch) = Some(WatchSlot {
             channel,
             batch_timeout_ms,
             read_size,
+            raw,
         });
+    }
+
+    /// Whether the attached watch streams bytes verbatim. False when none is attached.
+    pub fn watch_is_raw(&self) -> bool {
+        crate::sync_util::lock_or_recover(&self.watch)
+            .as_ref()
+            .is_some_and(|watch| watch.raw)
     }
 
     pub fn detach_watch(&self) {
@@ -288,7 +300,7 @@ impl RxHubShared {
             return;
         }
         if self.has_watch() {
-            route_watch_chunk(&path, chunk, state);
+            route_watch_chunk(&path, chunk, state, self.watch_is_raw());
             return;
         }
         push_idle(self, chunk);
@@ -571,8 +583,12 @@ pub(crate) fn route_exchange_chunk(
     waiter.push_bytes(chunk);
 }
 
-pub(crate) fn route_watch_chunk(path: &str, chunk: &[u8], state: &mut HubRoutingState) {
+pub(crate) fn route_watch_chunk(path: &str, chunk: &[u8], state: &mut HubRoutingState, raw: bool) {
     state.exchange_demux = None;
+    if raw {
+        state.combined_buffer.extend_from_slice(chunk);
+        return;
+    }
     for action in state.line_router.route_streaming(chunk, &[]) {
         match action {
             RxRouteAction::UrcLine(line) => {
@@ -855,7 +871,7 @@ mod tests {
         use tauri::ipc::Channel;
         let shared = Arc::new(RxHubShared::new());
         let channel = Channel::<SerialEvent>::new(|_| Ok(()));
-        shared.attach_watch(channel, 100, 1024);
+        shared.attach_watch(channel, 100, 1024, false);
         let err = shared.read_request(64, 100, false).unwrap_err();
         assert!(err.contains("watch"));
     }
@@ -881,7 +897,93 @@ mod tests {
         shared.feed_bytes(b"stale", &mut HubRoutingState::new("p".into()));
         assert!(!crate::sync_util::lock_or_recover(&shared.idle).is_empty());
         let channel = Channel::<SerialEvent>::new(|_| Ok(()));
-        shared.attach_watch(channel, 100, 1024);
+        shared.attach_watch(channel, 100, 1024, false);
         assert!(crate::sync_util::lock_or_recover(&shared.idle).is_empty());
+    }
+
+    fn watched(batch_timeout_ms: u64, raw: bool) -> Arc<RxHubShared> {
+        use tauri::ipc::Channel;
+        let shared = Arc::new(RxHubShared::new());
+        shared.attach_watch(
+            Channel::<SerialEvent>::new(|_| Ok(())),
+            batch_timeout_ms,
+            1024,
+            raw,
+        );
+        shared
+    }
+
+    fn data_events(events: &[SerialEvent]) -> Vec<Vec<u8>> {
+        events
+            .iter()
+            .filter_map(|ev| match ev {
+                SerialEvent::Data { data, size, .. } => {
+                    assert_eq!(*size, data.len());
+                    Some(data.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn urc_lines(events: &[SerialEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|ev| match ev {
+                SerialEvent::Urc { line, .. } => Some(line.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn raw_watch_streams_bytes_verbatim() {
+        // Every byte the text path would eat: a NUL, the whitespace the trim
+        // strips, and a pair that is not valid UTF-8.
+        let chunk: &[u8] = &[
+            0x24, 0x4d, 0x3e, 0x00, 0x09, 0x0d, 0x0a, 0x20, 0xff, 0xfe, 0x41,
+        ];
+        let shared = watched(100, true);
+        let mut state = HubRoutingState::new("p".into());
+        shared.feed_bytes(chunk, &mut state);
+        shared.flush_watch_now(&mut state);
+        assert_eq!(data_events(&state.pending_events), vec![chunk.to_vec()]);
+        assert!(urc_lines(&state.pending_events).is_empty());
+    }
+
+    #[test]
+    fn raw_watch_does_not_reclassify_at_looking_payload() {
+        let shared = watched(100, true);
+        let mut state = HubRoutingState::new("p".into());
+        shared.feed_bytes(b"RING\r\n", &mut state);
+        shared.flush_watch_now(&mut state);
+        assert_eq!(
+            data_events(&state.pending_events),
+            vec![b"RING\r\n".to_vec()]
+        );
+        assert!(urc_lines(&state.pending_events).is_empty());
+    }
+
+    #[test]
+    fn text_watch_still_routes_urc_lines() {
+        let shared = watched(100, false);
+        let mut state = HubRoutingState::new("p".into());
+        shared.feed_bytes(b"RING\r\n", &mut state);
+        shared.flush_watch_now(&mut state);
+        assert_eq!(urc_lines(&state.pending_events), vec!["RING".to_string()]);
+        assert!(data_events(&state.pending_events).is_empty());
+    }
+
+    #[test]
+    fn zero_batch_timeout_flushes_on_the_first_tick() {
+        let shared = watched(0, true);
+        let mut state = HubRoutingState::new("p".into());
+        shared.feed_bytes(b"\x24\x4d\x3e", &mut state);
+        assert!(state.pending_events.is_empty());
+        shared.tick("p", &mut state);
+        assert_eq!(
+            data_events(&state.pending_events),
+            vec![vec![0x24, 0x4d, 0x3e]]
+        );
     }
 }

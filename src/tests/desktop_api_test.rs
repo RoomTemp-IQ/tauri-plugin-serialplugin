@@ -368,6 +368,85 @@ mod tests {
         let _ = serial_port.close(path);
     }
 
+    /// A raw watch must hand the frontend the port's bytes untouched, and must not
+    /// hold them for the batching window.
+    #[cfg(unix)]
+    #[test]
+    fn raw_watch_streams_binary_verbatim_on_pty() {
+        use crate::events::{SerialEvent, WatchOptions};
+        use crate::state::{ConnectedPort, PortState, SerialportInfo};
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        use tauri::ipc::Channel;
+        use tauri::ipc::InvokeResponseBody;
+
+        let app = create_test_app();
+        let serial_port = app.state::<SerialPort<MockRuntime>>().inner().clone();
+
+        let (_pty, mut master, slave) = pty_pair_locked();
+        let path = "pty-raw-watch-test".to_string();
+
+        serial_port.serialports.lock().unwrap().insert(
+            path.clone(),
+            SerialportInfo {
+                state: PortState::Connected(ConnectedPort::new(Box::new(slave))),
+            },
+        );
+
+        let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = received.clone();
+        let channel = Channel::<SerialEvent>::new(move |body| {
+            if let InvokeResponseBody::Json(json) = body {
+                if let Ok(SerialEvent::Data { data, size, .. }) =
+                    serde_json::from_str::<SerialEvent>(&json)
+                {
+                    assert_eq!(size, data.len());
+                    received_clone.lock().unwrap().extend_from_slice(&data);
+                }
+            }
+            Ok(())
+        });
+
+        serial_port
+            .watch(
+                path.clone(),
+                WatchOptions {
+                    size: Some(4096),
+                    serial_data_flush_interval_ms: Some(0),
+                    raw: Some(true),
+                    ..Default::default()
+                },
+                channel,
+            )
+            .expect("watch");
+
+        // An MSP-shaped frame carrying every byte the text path would have eaten:
+        // a NUL, the whitespace its trim strips, and a pair that is not UTF-8.
+        let frame: &[u8] = &[
+            0x24, 0x4d, 0x3e, 0x06, 0x64, 0x00, 0x09, 0x0d, 0x0a, 0x20, 0xff, 0xfe, 0x2a,
+        ];
+        let started = Instant::now();
+        master.write_all(frame).expect("write frame");
+        master.flush().expect("flush");
+
+        let deadline = started + Duration::from_secs(3);
+        while received.lock().unwrap().len() < frame.len() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let elapsed = started.elapsed();
+
+        assert_eq!(received.lock().unwrap().as_slice(), frame);
+        // The default batching window is 1000 ms. Arriving well inside that is
+        // what proves a zero flush interval reaches the hub loop.
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "frame took {elapsed:?} to arrive"
+        );
+
+        let _ = serial_port.close(path);
+    }
+
     /// PTY peer responds with OK when it receives the command (master must drain RX).
     #[cfg(unix)]
     #[test]
